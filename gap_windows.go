@@ -368,11 +368,52 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 		session: newSession,
 	}
 
+	// MaintainConnection only starts connecting, so wait like the other backends do.
+	// See https://learn.microsoft.com/en-us/uwp/api/windows.devices.bluetooth.genericattributeprofile.gattsession.maintainconnection
+	timeout := defaultConnectionTimeout
+	if params.ConnectionTimeout != 0 {
+		timeout = time.Duration(int64(params.ConnectionTimeout)*625) * time.Microsecond
+	}
+	if err := waitConnected(device.connected, timeout); err != nil {
+		_ = device.Disconnect()
+		return Device{}, err
+	}
+
 	if a.connectHandler != nil {
 		a.connectHandler(device, true)
 	}
 
 	return device, nil
+}
+
+const (
+	defaultConnectionTimeout = 10 * time.Second
+	connectionPollInterval   = 50 * time.Millisecond
+)
+
+var errConnectionTimeout = errors.New("bluetooth: timeout while connecting")
+
+// waitConnected returns once connected reports true, or fails after timeout.
+// The fork has no connection status handler, so it polls.
+func waitConnected(connected func() (bool, error), timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		if ok, err := connected(); err == nil && ok {
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			return errConnectionTimeout
+		}
+		time.Sleep(connectionPollInterval)
+	}
+}
+
+func (d Device) connected() (bool, error) {
+	status, err := d.device.GetConnectionStatus()
+	if err != nil {
+		return false, err
+	}
+	return status == bluetooth.BluetoothConnectionStatusConnected, nil
 }
 
 // Disconnect from the BLE device. This method is non-blocking and does not
