@@ -18,7 +18,7 @@ package main
 import (
 	"strconv"
 
-	"tinygo.org/x/bluetooth"
+	bluetooth "github.com/DankersW/tinygo-bluetooth"
 )
 
 var adapter = bluetooth.DefaultAdapter

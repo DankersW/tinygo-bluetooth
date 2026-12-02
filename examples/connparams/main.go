@@ -12,7 +12,7 @@ package main
 import (
 	"time"
 
-	"tinygo.org/x/bluetooth"
+	bluetooth "github.com/DankersW/tinygo-bluetooth"
 )
 
 var (

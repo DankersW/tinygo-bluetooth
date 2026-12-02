@@ -8,7 +8,7 @@ import (
 	"machine"
 	"time"
 
-	"tinygo.org/x/bluetooth"
+	bluetooth "github.com/DankersW/tinygo-bluetooth"
 	"tinygo.org/x/drivers/ws2812"
 )
 
