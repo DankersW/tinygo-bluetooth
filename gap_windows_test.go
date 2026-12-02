@@ -33,3 +33,24 @@ func TestWaitConnected(t *testing.T) {
 		})
 	}
 }
+
+func TestLinkStateReportsEachChangeOnce(t *testing.T) {
+	var got []bool
+	link := &linkState{handler: func(_ Device, connected bool) { got = append(got, connected) }}
+
+	for _, connected := range []bool{false, true, true, false, false, true} {
+		link.report(Device{}, connected)
+	}
+
+	want := []bool{true, false, true}
+	if len(got) != len(want) {
+		t.Fatalf("handler calls = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("handler calls = %v, want %v", got, want)
+		}
+	}
+
+	(&linkState{}).report(Device{}, true) // no handler set
+}
