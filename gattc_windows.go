@@ -112,10 +112,7 @@ func (d Device) DiscoverServices(filterUUIDs []UUID) ([]DeviceService, error) {
 			}
 		}
 
-		go func() {
-			<-d.ctx.Done()
-			srv.Close()
-		}()
+		d.services.add(srv)
 
 		services = append(services, DeviceService{
 			uuidWrapper: serviceUuid,

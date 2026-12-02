@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -292,8 +294,33 @@ type Device struct {
 
 	Address Address // the MAC address of the device
 
-	device  *bluetooth.BluetoothLEDevice
-	session *genericattributeprofile.GattSession
+	device   *bluetooth.BluetoothLEDevice
+	session  *genericattributeprofile.GattSession
+	services *openServices
+}
+
+// openServices are the services DiscoverServices returned, which Disconnect closes.
+type openServices struct {
+	mu   sync.Mutex
+	list []*genericattributeprofile.GattDeviceService
+}
+
+func (s *openServices) add(srv *genericattributeprofile.GattDeviceService) {
+	s.mu.Lock()
+	if !slices.Contains(s.list, srv) {
+		s.list = append(s.list, srv)
+	}
+	s.mu.Unlock()
+}
+
+func (s *openServices) close() {
+	s.mu.Lock()
+	list := s.list
+	s.list = nil
+	s.mu.Unlock()
+	for _, srv := range list {
+		_ = srv.Close()
+	}
 }
 
 // Connect starts a connection attempt to the given peripheral device address.
@@ -369,8 +396,9 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 
 		Address: address,
 
-		device:  bleDevice,
-		session: newSession,
+		device:   bleDevice,
+		session:  newSession,
+		services: &openServices{},
 	}
 
 	// MaintainConnection only starts connecting, so wait like the other backends do.
@@ -434,6 +462,10 @@ func (d Device) Disconnect() error {
 	go func() {
 		defer d.device.Release()
 		defer d.session.Release()
+
+		// Windows keeps open services for seconds and answers AccessDenied to
+		// the next discovery of their characteristics.
+		d.services.close()
 
 		connErr := d.session.SetMaintainConnection(false)
 
