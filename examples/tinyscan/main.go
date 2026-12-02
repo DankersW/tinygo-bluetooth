@@ -5,7 +5,7 @@ import (
 	"image/color"
 	"time"
 
-	"tinygo.org/x/bluetooth"
+	bluetooth "github.com/DankersW/tinygo-bluetooth"
 	"tinygo.org/x/tinyterm"
 )
 

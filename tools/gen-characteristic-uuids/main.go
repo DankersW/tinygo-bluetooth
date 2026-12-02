@@ -16,7 +16,7 @@ import (
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
 
-	"tinygo.org/x/bluetooth"
+	bluetooth "github.com/DankersW/tinygo-bluetooth"
 )
 
 type Characteristic struct {

@@ -4,8 +4,8 @@ package main
 // details.
 
 import (
-	"tinygo.org/x/bluetooth"
-	"tinygo.org/x/bluetooth/rawterm"
+	bluetooth "github.com/DankersW/tinygo-bluetooth"
+	"github.com/DankersW/tinygo-bluetooth/rawterm"
 )
 
 var (

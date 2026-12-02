@@ -24,7 +24,7 @@
 package main
 
 import (
-	"tinygo.org/x/bluetooth"
+	bluetooth "github.com/DankersW/tinygo-bluetooth"
 )
 
 var (

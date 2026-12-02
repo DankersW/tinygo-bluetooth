@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"tinygo.org/x/bluetooth"
+	bluetooth "github.com/DankersW/tinygo-bluetooth"
 )
 
 var adapter = bluetooth.DefaultAdapter

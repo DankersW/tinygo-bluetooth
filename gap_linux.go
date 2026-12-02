@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 	"github.com/godbus/dbus/v5/prop"
@@ -215,6 +216,15 @@ func (a *Adapter) Scan(callback func(*Adapter, ScanResult)) error {
 		return errScanning
 	}
 
+	// StopScan returns before the stopped scan has released its discovery
+	// session. Wait for that: BlueZ allows one session per client, so a scan
+	// started in between would have it stopped by the previous one.
+	a.scanMu.Lock()
+	defer a.scanMu.Unlock()
+	if a.scanCancelChan != nil {
+		return errScanning
+	}
+
 	signal := make(chan *dbus.Signal)
 	a.bus.Signal(signal)
 	defer a.bus.RemoveSignal(signal)
@@ -285,6 +295,7 @@ func (a *Adapter) Scan(callback func(*Adapter, ScanResult)) error {
 	// NOTE: We must call Go here, not Call, because it can block if adapter is
 	// powered off, or was recently powered off.
 	startDiscovery := a.adapter.Go("org.bluez.Adapter1.StartDiscovery", 0, nil)
+	startAttempts := 1
 
 	for {
 		// Check whether the scan is stopped. This is necessary to avoid a race
@@ -293,17 +304,36 @@ func (a *Adapter) Scan(callback func(*Adapter, ScanResult)) error {
 		// StopScan is called).
 		select {
 		case <-cancelChan:
-			return a.adapter.Call("org.bluez.Adapter1.StopDiscovery", 0).Err
+			return a.stopDiscovery()
 		default:
 		}
 
 		select {
 		case <-startDiscovery.Done:
-			if startDiscovery.Err != nil {
+			if startDiscovery.Err == nil {
+				continue
+			}
+			if isDiscoveryBusy(startDiscovery.Err) && startAttempts < discoveryStartAttempts {
+				// Either a session of this client outlived the scan that
+				// started it, or the controller was busy. Release what is
+				// there and start again.
+				_ = a.stopDiscovery()
+				select {
+				case <-cancelChan:
+					return nil
+				case <-time.After(discoveryRetryInterval):
+				}
+				startAttempts++
+				startDiscovery = a.adapter.Go("org.bluez.Adapter1.StartDiscovery", 0, nil)
+				continue
+			}
+			select {
+			case <-cancelChan: // StopScan got there first
+			default:
 				close(cancelChan)
 				a.scanCancelChan = nil
-				return startDiscovery.Err
 			}
+			return startDiscovery.Err
 		case sig := <-signal:
 			// This channel receives anything that we watch for, so we'll have
 			// to check for signals that are relevant to us.
@@ -358,6 +388,36 @@ func (a *Adapter) Scan(callback func(*Adapter, ScanResult)) error {
 	}
 
 	// unreachable
+}
+
+const (
+	// BlueZ answers StartDiscovery only once the controller is scanning, which
+	// takes seconds when it first has to end a passive scan.
+	discoveryStopTimeout   = 15 * time.Second
+	discoveryRetryInterval = 200 * time.Millisecond
+	discoveryStartAttempts = 5
+)
+
+// isDiscoveryBusy reports whether BlueZ refused a discovery call because
+// another one of this client is in progress.
+func isDiscoveryBusy(err error) bool {
+	var dbusErr dbus.Error
+	return errors.As(err, &dbusErr) && dbusErr.Name == "org.bluez.Error.InProgress"
+}
+
+// stopDiscovery releases this client's discovery session. BlueZ refuses to
+// stop a session whose start it has not answered yet, and keeps it: every
+// later StartDiscovery of this client then fails with InProgress. So a refused
+// stop is repeated until BlueZ takes it.
+func (a *Adapter) stopDiscovery() error {
+	deadline := time.Now().Add(discoveryStopTimeout)
+	for {
+		err := a.adapter.Call("org.bluez.Adapter1.StopDiscovery", 0).Err
+		if !isDiscoveryBusy(err) || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(discoveryRetryInterval)
+	}
 }
 
 // StopScan stops any in-progress scan. It can be called from within a Scan

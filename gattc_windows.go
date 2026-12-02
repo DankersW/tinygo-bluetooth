@@ -19,6 +19,7 @@ var (
 	errNoWriteWithoutResponse    = errors.New("bluetooth: write without response not supported")
 	errWriteFailed               = errors.New("bluetooth: write failed")
 	errNoRead                    = errors.New("bluetooth: read not supported")
+	errReadFailed                = errors.New("bluetooth: read failed")
 	errNoNotify                  = errors.New("bluetooth: notify not supported")
 	errNoIndicate                = errors.New("bluetooth: indicate not supported")
 	errNoNotifyOrIndicate        = errors.New("bluetooth: notify or indicate not supported")
@@ -29,6 +30,7 @@ var (
 type NotificationMode = genericattributeprofile.GattCharacteristicProperties
 
 const (
+	NotificationModeDisable  NotificationMode = genericattributeprofile.GattCharacteristicPropertiesNone
 	NotificationModeNotify   NotificationMode = genericattributeprofile.GattCharacteristicPropertiesNotify
 	NotificationModeIndicate NotificationMode = genericattributeprofile.GattCharacteristicPropertiesIndicate
 )
@@ -46,6 +48,7 @@ func (d Device) DiscoverServices(filterUUIDs []UUID) ([]DeviceService, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer getServicesOperation.Release()
 
 	if err := awaitAsyncOperation(getServicesOperation, genericattributeprofile.SignatureGattDeviceServicesResult); err != nil {
 		return nil, err
@@ -57,6 +60,7 @@ func (d Device) DiscoverServices(filterUUIDs []UUID) ([]DeviceService, error) {
 	}
 
 	servicesResult := (*genericattributeprofile.GattDeviceServicesResult)(res)
+	defer servicesResult.Release()
 
 	status, err := servicesResult.GetStatus()
 	if err != nil {
@@ -70,6 +74,7 @@ func (d Device) DiscoverServices(filterUUIDs []UUID) ([]DeviceService, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer servicesVector.Release()
 
 	// Convert services vector to array
 	servicesSize, err := servicesVector.GetSize()
@@ -107,10 +112,7 @@ func (d Device) DiscoverServices(filterUUIDs []UUID) ([]DeviceService, error) {
 			}
 		}
 
-		go func() {
-			<-d.ctx.Done()
-			srv.Close()
-		}()
+		d.services.add(srv)
 
 		services = append(services, DeviceService{
 			uuidWrapper: serviceUuid,
@@ -170,6 +172,7 @@ func (s DeviceService) DiscoverCharacteristics(filterUUIDs []UUID) ([]DeviceChar
 	if err != nil {
 		return nil, err
 	}
+	defer getCharacteristicsOp.Release()
 
 	// IAsyncOperation<GattCharacteristicsResult>
 	if err := awaitAsyncOperation(getCharacteristicsOp, genericattributeprofile.SignatureGattCharacteristicsResult); err != nil {
@@ -182,12 +185,21 @@ func (s DeviceService) DiscoverCharacteristics(filterUUIDs []UUID) ([]DeviceChar
 	}
 
 	gattCharResult := (*genericattributeprofile.GattCharacteristicsResult)(res)
+	defer gattCharResult.Release()
+
+	status, err := gattCharResult.GetStatus()
+	if err != nil {
+		return nil, err
+	} else if status != genericattributeprofile.GattCommunicationStatusSuccess {
+		return nil, fmt.Errorf("could not retrieve service characteristics, operation failed with code %d", status)
+	}
 
 	// IVectorView<GattCharacteristic>
 	charVector, err := gattCharResult.GetCharacteristics()
 	if err != nil {
 		return nil, err
 	}
+	defer charVector.Release()
 
 	// Convert characteristics vector to array
 	characteristicsSize, err := charVector.GetSize()
@@ -250,6 +262,9 @@ type DeviceCharacteristic struct {
 	properties     genericattributeprofile.GattCharacteristicProperties
 
 	service DeviceService
+
+	valueChangedEventHandler      *foundation.TypedEventHandler
+	valueChangedEventHandlerToken foundation.EventRegistrationToken
 }
 
 // UUID returns the UUID for this DeviceCharacteristic.
@@ -304,9 +319,14 @@ func (c DeviceCharacteristic) write(p []byte, mode genericattributeprofile.GattW
 	if err != nil {
 		return 0, err
 	}
+	defer value.Release()
 
 	// IAsyncOperation<GattCommunicationStatus>
 	asyncOp, err := c.characteristic.WriteValueWithOptionAsync(value, mode)
+	if err != nil {
+		return 0, err
+	}
+	defer asyncOp.Release()
 
 	if err := awaitAsyncOperation(asyncOp, genericattributeprofile.SignatureGattCommunicationStatus); err != nil {
 		return 0, err
@@ -338,6 +358,7 @@ func (c DeviceCharacteristic) Read(data []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer readOp.Release()
 
 	// IAsyncOperation<GattReadResult>
 	if err := awaitAsyncOperation(readOp, genericattributeprofile.SignatureGattReadResult); err != nil {
@@ -350,20 +371,39 @@ func (c DeviceCharacteristic) Read(data []byte) (int, error) {
 	}
 
 	result := (*genericattributeprofile.GattReadResult)(res)
+	defer result.Release()
+
+	// A failed read comes back as a non-success status with a nil value, not as an error.
+	// https://learn.microsoft.com/en-us/uwp/api/windows.devices.bluetooth.genericattributeprofile.gattreadresult.status
+	status, err := result.GetStatus()
+	if err != nil {
+		return 0, err
+	} else if status != genericattributeprofile.GattCommunicationStatusSuccess {
+		return 0, fmt.Errorf("%w, operation failed with code %d", errReadFailed, status)
+	}
 
 	buffer, err := result.GetValue()
 	if err != nil {
 		return 0, err
 	}
+	if buffer == nil {
+		return 0, errReadFailed
+	}
+	defer buffer.Release()
 
 	datareader, err := streams.DataReaderFromBuffer(buffer)
 	if err != nil {
 		return 0, err
 	}
+	defer datareader.Release()
 
 	bufferlen, err := buffer.GetLength()
 	if err != nil {
 		return 0, err
+	}
+
+	if bufferlen == 0 {
+		return 0, nil
 	}
 
 	readBuffer, err := datareader.ReadBytes(bufferlen)
@@ -377,9 +417,13 @@ func (c DeviceCharacteristic) Read(data []byte) (int, error) {
 
 // EnableNotifications enables notifications or indicate in the Client Characteristic
 // Configuration Descriptor (CCCD). And it favors Notify over Indicate.
+//
+// Users may call EnableNotifications with a nil callback to disable notifications.
 func (c DeviceCharacteristic) EnableNotifications(callback func(buf []byte)) error {
 	var err error
-	if c.properties&genericattributeprofile.GattCharacteristicPropertiesNotify != 0 {
+	if callback == nil {
+		err = c.EnableNotificationsWithMode(NotificationModeDisable, nil)
+	} else if c.properties&genericattributeprofile.GattCharacteristicPropertiesNotify != 0 {
 		err = c.EnableNotificationsWithMode(NotificationModeNotify, callback)
 	} else if c.properties&genericattributeprofile.GattCharacteristicPropertiesIndicate != 0 {
 		err = c.EnableNotificationsWithMode(NotificationModeIndicate, callback)
@@ -396,10 +440,13 @@ func (c DeviceCharacteristic) EnableNotifications(callback func(buf []byte)) err
 // EnableNotificationsWithMode enables notifications in the Client Characteristic
 // Configuration Descriptor (CCCD). This means that most peripherals will send a
 // notification with a new value every time the value of the characteristic
-// changes. And you can select the notify/indicate mode as you need.
+// changes. And you can select the disable/notify/indicate mode as you need.
 func (c DeviceCharacteristic) EnableNotificationsWithMode(mode NotificationMode, callback func(buf []byte)) error {
 	configValue := genericattributeprofile.GattClientCharacteristicConfigurationDescriptorValueNone
-	if mode == NotificationModeIndicate {
+	if mode == NotificationModeDisable {
+		// set to none mode, which disables notifications.
+		configValue = genericattributeprofile.GattClientCharacteristicConfigurationDescriptorValueNone
+	} else if mode == NotificationModeIndicate {
 		if c.properties&genericattributeprofile.GattCharacteristicPropertiesIndicate == 0 {
 			return errNoIndicate
 		}
@@ -415,44 +462,56 @@ func (c DeviceCharacteristic) EnableNotificationsWithMode(mode NotificationMode,
 		return errInvalidNotificationMode
 	}
 
-	// listen value changed event
-	// TypedEventHandler<GattCharacteristic,GattValueChangedEventArgs>
-	guid := winrt.ParameterizedInstanceGUID(foundation.GUIDTypedEventHandler, genericattributeprofile.SignatureGattCharacteristic, genericattributeprofile.SignatureGattValueChangedEventArgs)
-	valueChangedEventHandler := foundation.NewTypedEventHandler(ole.NewGUID(guid), func(instance *foundation.TypedEventHandler, sender, args unsafe.Pointer) {
-		valueChangedEvent := (*genericattributeprofile.GattValueChangedEventArgs)(args)
+	if c.valueChangedEventHandler != nil {
+		_ = c.characteristic.RemoveValueChanged(c.valueChangedEventHandlerToken)
+		c.valueChangedEventHandler.Release()
+		c.valueChangedEventHandler = nil
+	}
 
-		buf, err := valueChangedEvent.GetCharacteristicValue()
+	if mode != NotificationModeDisable {
+		// listen value changed event
+		// TypedEventHandler<GattCharacteristic,GattValueChangedEventArgs>
+		guid := winrt.ParameterizedInstanceGUID(foundation.GUIDTypedEventHandler, genericattributeprofile.SignatureGattCharacteristic, genericattributeprofile.SignatureGattValueChangedEventArgs)
+		valueChangedEventHandler := foundation.NewTypedEventHandler(ole.NewGUID(guid), func(instance *foundation.TypedEventHandler, sender, args unsafe.Pointer) {
+			valueChangedEvent := (*genericattributeprofile.GattValueChangedEventArgs)(args)
+
+			buf, err := valueChangedEvent.GetCharacteristicValue()
+			if err != nil {
+				return
+			}
+			defer buf.Release()
+
+			reader, err := streams.DataReaderFromBuffer(buf)
+			if err != nil {
+				return
+			}
+			defer reader.Release()
+
+			buflen, err := buf.GetLength()
+			if err != nil {
+				return
+			}
+
+			data, err := reader.ReadBytes(buflen)
+			if err != nil {
+				return
+			}
+
+			callback(data)
+		})
+		token, err := c.characteristic.AddValueChanged(valueChangedEventHandler)
 		if err != nil {
-			return
+			return err
 		}
-
-		reader, err := streams.DataReaderFromBuffer(buf)
-		if err != nil {
-			return
-		}
-		defer reader.Release()
-
-		buflen, err := buf.GetLength()
-		if err != nil {
-			return
-		}
-
-		data, err := reader.ReadBytes(buflen)
-		if err != nil {
-			return
-		}
-
-		callback(data)
-	})
-	_, err := c.characteristic.AddValueChanged(valueChangedEventHandler)
-	if err != nil {
-		return err
+		c.valueChangedEventHandlerToken = token
+		c.valueChangedEventHandler = valueChangedEventHandler
 	}
 
 	writeOp, err := c.characteristic.WriteClientCharacteristicConfigurationDescriptorAsync(configValue)
 	if err != nil {
 		return err
 	}
+	defer writeOp.Release()
 
 	// IAsyncOperation<GattCommunicationStatus>
 	if err := awaitAsyncOperation(writeOp, genericattributeprofile.SignatureGattCommunicationStatus); err != nil {

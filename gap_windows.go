@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -241,11 +244,13 @@ func getScanResultFromArgs(args *advertisement.BluetoothLEAdvertisementReceivedE
 			manData := (*advertisement.BluetoothLEManufacturerData)(element)
 			companyID, _ := manData.GetCompanyId()
 			buffer, _ := manData.GetData()
-			manufacturerData = append(manufacturerData, ManufacturerDataElement{
-				CompanyID: companyID,
-				Data:      bufferToSlice(buffer),
-			})
-			buffer.Release()
+			if buffer != nil {
+				manufacturerData = append(manufacturerData, ManufacturerDataElement{
+					CompanyID: companyID,
+					Data:      bufferToSlice(buffer),
+				})
+				buffer.Release()
+			}
 			manData.Release()
 		}
 	}
@@ -290,8 +295,48 @@ type Device struct {
 
 	Address Address // the MAC address of the device
 
-	device  *bluetooth.BluetoothLEDevice
-	session *genericattributeprofile.GattSession
+	device                        *bluetooth.BluetoothLEDevice
+	session                       *genericattributeprofile.GattSession
+	connectionStatusListenerToken foundation.EventRegistrationToken
+	connectionStatusListener      *foundation.TypedEventHandler
+	services                      *openServices
+	link                          *linkState
+}
+
+// linkState calls the connect handler once for each change of the link.
+type linkState struct {
+	connected atomic.Bool
+	handler   func(device Device, connected bool)
+}
+
+func (s *linkState) report(d Device, connected bool) {
+	if s.connected.CompareAndSwap(!connected, connected) && s.handler != nil {
+		s.handler(d, connected)
+	}
+}
+
+// openServices are the services DiscoverServices returned, which Disconnect closes.
+type openServices struct {
+	mu   sync.Mutex
+	list []*genericattributeprofile.GattDeviceService
+}
+
+func (s *openServices) add(srv *genericattributeprofile.GattDeviceService) {
+	s.mu.Lock()
+	if !slices.Contains(s.list, srv) {
+		s.list = append(s.list, srv)
+	}
+	s.mu.Unlock()
+}
+
+func (s *openServices) close() {
+	s.mu.Lock()
+	list := s.list
+	s.list = nil
+	s.mu.Unlock()
+	for _, srv := range list {
+		_ = srv.Close()
+	}
 }
 
 // Connect starts a connection attempt to the given peripheral device address.
@@ -308,6 +353,7 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 	if err != nil {
 		return Device{}, err
 	}
+	defer bleDeviceOp.Release()
 
 	// We need to pass the signature of the parameter returned by the async operation:
 	// IAsyncOperation<BluetoothLEDevice>
@@ -333,6 +379,7 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 	if err != nil {
 		return Device{}, err
 	}
+	defer dID.Release()
 
 	// Windows does not support explicitly connecting to a device.
 	// Instead it has the concept of a GATT session that is owned
@@ -341,6 +388,7 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 	if err != nil {
 		return Device{}, err
 	}
+	defer gattSessionOp.Release()
 
 	if err := awaitAsyncOperation(gattSessionOp, genericattributeprofile.SignatureGattSession); err != nil {
 		return Device{}, fmt.Errorf("error getting gatt session: %w", err)
@@ -364,15 +412,80 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 
 		Address: address,
 
-		device:  bleDevice,
-		session: newSession,
+		device:   bleDevice,
+		session:  newSession,
+		services: &openServices{},
+		link:     &linkState{handler: a.connectHandler},
 	}
 
-	if a.connectHandler != nil {
-		a.connectHandler(device, true)
+	// https://learn.microsoft.com/en-us/uwp/api/windows.devices.bluetooth.bluetoothledevice.connectionstatuschanged
+	// TypedEventHandler<BluetoothLEDevice,object>
+	connectionStatusChangedGUID := winrt.ParameterizedInstanceGUID(
+		foundation.GUIDTypedEventHandler,
+		bluetooth.SignatureBluetoothLEDevice,
+		"cinterface(IInspectable)", // object
+	)
+	handler := foundation.NewTypedEventHandler(ole.NewGUID(connectionStatusChangedGUID), func(instance *foundation.TypedEventHandler, sender, arg unsafe.Pointer) {
+		status, err := bleDevice.GetConnectionStatus()
+		if err != nil {
+			return
+		}
+		device.link.report(device, status == bluetooth.BluetoothConnectionStatusConnected)
+	})
+	token, err := device.device.AddConnectionStatusChanged(handler)
+	if err != nil {
+		_ = handler.Release()
+		_ = device.Disconnect()
+		return Device{}, err
 	}
+	device.connectionStatusListenerToken = token
+	device.connectionStatusListener = handler
+
+	// MaintainConnection only starts connecting, so wait like the other backends do.
+	// See https://learn.microsoft.com/en-us/uwp/api/windows.devices.bluetooth.genericattributeprofile.gattsession.maintainconnection
+	timeout := defaultConnectionTimeout
+	if params.ConnectionTimeout != 0 {
+		timeout = time.Duration(int64(params.ConnectionTimeout)*625) * time.Microsecond
+	}
+	if err := waitConnected(device.connected, timeout); err != nil {
+		_ = device.Disconnect()
+		return Device{}, err
+	}
+
+	// The link can come up before the listener is added, which misses its event.
+	device.link.report(device, true)
 
 	return device, nil
+}
+
+const (
+	defaultConnectionTimeout = 10 * time.Second
+	connectionPollInterval   = 50 * time.Millisecond
+)
+
+var errConnectionTimeout = errors.New("bluetooth: timeout while connecting")
+
+// waitConnected returns once connected reports true, or fails after timeout.
+// The fork has no connection status handler, so it polls.
+func waitConnected(connected func() (bool, error), timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		if ok, err := connected(); err == nil && ok {
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			return errConnectionTimeout
+		}
+		time.Sleep(connectionPollInterval)
+	}
+}
+
+func (d Device) connected() (bool, error) {
+	status, err := d.device.GetConnectionStatus()
+	if err != nil {
+		return false, err
+	}
+	return status == bluetooth.BluetoothConnectionStatusConnected, nil
 }
 
 // Disconnect from the BLE device. This method is non-blocking and does not
@@ -380,14 +493,17 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 func (d Device) Disconnect() error {
 	d.cancel()
 
-	if DefaultAdapter.connectHandler != nil {
-		DefaultAdapter.connectHandler(d, false)
-	}
-
 	errCh := make(chan error, 1)
 	go func() {
 		defer d.device.Release()
 		defer d.session.Release()
+		if d.connectionStatusListener != nil {
+			defer d.connectionStatusListener.Release()
+		}
+
+		// Windows keeps open services for seconds and answers AccessDenied to
+		// the next discovery of their characteristics.
+		d.services.close()
 
 		connErr := d.session.SetMaintainConnection(false)
 
@@ -400,6 +516,9 @@ func (d Device) Disconnect() error {
 		time.Sleep(100 * time.Millisecond)
 
 		sessionCloseErr := d.session.Close()
+		if d.connectionStatusListener != nil {
+			_ = d.device.RemoveConnectionStatusChanged(d.connectionStatusListenerToken)
+		}
 		deviceCloseErr := d.device.Close()
 
 		errCh <- errors.Join(connErr, sessionCloseErr, deviceCloseErr)
@@ -411,6 +530,8 @@ func (d Device) Disconnect() error {
 	case <-time.After(2 * time.Second):
 		closeErr = fmt.Errorf("disconnect close timeout: %w", context.DeadlineExceeded)
 	}
+	// A disconnect this side asked for is reported too, once.
+	d.link.report(d, false)
 
 	return closeErr
 }

@@ -8,6 +8,7 @@ package bluetooth
 import (
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/godbus/dbus/v5"
 )
@@ -17,6 +18,7 @@ const defaultAdapter = "hci0"
 type Adapter struct {
 	id                   string
 	scanCancelChan       chan struct{}
+	scanMu               sync.Mutex // held by Scan until its discovery session is released
 	bus                  *dbus.Conn
 	bluez                dbus.BusObject // object at /
 	adapter              dbus.BusObject // object at /org/bluez/hciX
