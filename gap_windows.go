@@ -488,6 +488,7 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 const (
 	defaultConnectionTimeout = 10 * time.Second
 	connectionPollInterval   = 50 * time.Millisecond
+	disconnectTimeout        = 2 * time.Second
 )
 
 var errConnectionTimeout = errors.New("bluetooth: timeout while connecting")
@@ -520,6 +521,9 @@ func (d Device) connected() (bool, error) {
 func (d Device) Disconnect() error {
 	d.cancel()
 
+	var step atomic.Value // what the close is doing, for the timeout error
+	step.Store("settling")
+
 	errCh := make(chan error, 1)
 	go func() {
 		defer d.device.Release()
@@ -528,24 +532,32 @@ func (d Device) Disconnect() error {
 			defer d.connectionStatusListener.Release()
 		}
 
-		// Windows keeps open services for seconds and answers AccessDenied to
-		// the next discovery of their characteristics.
-		d.services.close()
-
-		connErr := d.session.SetMaintainConnection(false)
-
-		// TODO: find a way to unscribribe from notifications like how Bleak does
-
 		// HACK: Give Windows BLE stack time to settle before closing.
 		// This is a documented workaround from the Bleak Python library.
 		// https://bleak.readthedocs.io/en/latest/_modules/bleak/backends/winrt/client.html
 		// Without this delay, Close() can hang indefinitely on Windows 11.
+		// Bleak settles before closing the services too.
 		time.Sleep(100 * time.Millisecond)
 
+		// Windows keeps open services for seconds and answers AccessDenied to
+		// the next discovery of their characteristics.
+		step.Store("closing the services")
+		d.services.close()
+
+		step.Store("releasing the connection")
+		connErr := d.session.SetMaintainConnection(false)
+
+		// TODO: find a way to unscribribe from notifications like how Bleak does
+
+		time.Sleep(100 * time.Millisecond)
+
+		step.Store("closing the session")
 		sessionCloseErr := d.session.Close()
 		if d.connectionStatusListener != nil {
+			step.Store("removing the status listener")
 			_ = d.device.RemoveConnectionStatusChanged(d.connectionStatusListenerToken)
 		}
+		step.Store("closing the device")
 		deviceCloseErr := d.device.Close()
 
 		errCh <- errors.Join(connErr, sessionCloseErr, deviceCloseErr)
@@ -554,8 +566,8 @@ func (d Device) Disconnect() error {
 	var closeErr error
 	select {
 	case closeErr = <-errCh:
-	case <-time.After(2 * time.Second):
-		closeErr = fmt.Errorf("disconnect close timeout: %w", context.DeadlineExceeded)
+	case <-time.After(disconnectTimeout):
+		closeErr = fmt.Errorf("disconnect timed out %s: %w", step.Load(), context.DeadlineExceeded)
 	}
 	// A disconnect this side asked for is reported too, once.
 	d.link.report(d, false)
