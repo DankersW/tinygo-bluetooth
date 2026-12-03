@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/go-ole/go-ole"
@@ -37,6 +38,40 @@ func (a *Adapter) Enable() error {
 	return ole.RoInitialize(1) // initialize with multithreading enabled
 }
 
+// asyncOperationTimeout bounds every WinRT operation. Windows sometimes never
+// completes one when the link drops while it is running.
+const asyncOperationTimeout = 10 * time.Second
+
+var errAsyncOperationTimeout = errors.New("bluetooth: async operation timed out")
+
+// completedWithin reports whether done closed before the timeout.
+func completedWithin(done <-chan struct{}, timeout time.Duration) bool {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// cancelAsyncOperation asks Windows to abandon the operation. Best effort.
+func cancelAsyncOperation(asyncOperation *foundation.IAsyncOperation) {
+	var asyncInfo *foundation.IAsyncInfo
+	hr, _, _ := syscall.SyscallN(
+		asyncOperation.VTable().QueryInterface,
+		uintptr(unsafe.Pointer(asyncOperation)),
+		uintptr(unsafe.Pointer(ole.NewGUID(foundation.GUIDIAsyncInfo))),
+		uintptr(unsafe.Pointer(&asyncInfo)),
+	)
+	if hr != 0 {
+		return
+	}
+	defer asyncInfo.Release()
+	_ = asyncInfo.Cancel()
+}
+
 func awaitAsyncOperation(asyncOperation *foundation.IAsyncOperation, genericParamSignature string) error {
 	var status foundation.AsyncStatus
 
@@ -55,8 +90,12 @@ func awaitAsyncOperation(asyncOperation *foundation.IAsyncOperation, genericPara
 
 	asyncOperation.SetCompleted(handler)
 
-	// Wait until async operation has stopped, and finish.
-	<-waitChan
+	// Wait until async operation has stopped, and finish. Windows holds its own
+	// reference to the handler, so a late completion after a timeout is harmless.
+	if !completedWithin(waitChan, asyncOperationTimeout) {
+		cancelAsyncOperation(asyncOperation)
+		return errAsyncOperationTimeout
+	}
 
 	if status != foundation.AsyncStatusCompleted {
 		if err := getAsyncError(asyncOperation); err != nil {
