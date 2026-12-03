@@ -10,13 +10,12 @@ import (
 
 	"github.com/go-ole/go-ole"
 	"github.com/saltosystems/winrt-go"
-	"github.com/saltosystems/winrt-go/windows/devices/bluetooth/advertisement"
 	"github.com/saltosystems/winrt-go/windows/foundation"
 	"golang.org/x/sys/windows"
 )
 
 type Adapter struct {
-	watcher *advertisement.BluetoothLEAdvertisementWatcher
+	scans scanSlot
 
 	connectHandler func(device Device, connected bool)
 

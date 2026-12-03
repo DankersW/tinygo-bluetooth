@@ -128,25 +128,38 @@ func (a *Advertisement) Stop() error {
 
 // Scan starts a BLE scan. It is stopped by a call to StopScan. A common pattern
 // is to cancel the scan when a particular device has been found.
-func (a *Adapter) Scan(callback func(*Adapter, ScanResult)) (err error) {
-	if a.watcher != nil {
-		// Cannot scan more than once: which one should ScanStop()
-		// stop?
-		return errScanning
+func (a *Adapter) Scan(callback func(*Adapter, ScanResult)) error {
+	session, err := a.scans.begin()
+	if err != nil {
+		return err
 	}
 
-	a.watcher, err = advertisement.NewBluetoothLEAdvertisementWatcher()
+	// Off this goroutine: a watcher call Windows never returns from must not
+	// hold the caller, nor the next scan.
+	done := make(chan error, 1)
+	go func() { done <- a.runScan(session, callback) }()
+
+	select {
+	case err := <-done:
+		a.scans.end(session)
+		return err
+	case <-session.abandoned:
+		return session.abandonErr
+	}
+}
+
+// runScan scans until StopScan stops the watcher or the session is abandoned.
+func (a *Adapter) runScan(session *scanSession, callback func(*Adapter, ScanResult)) (err error) {
+	watcher, err := advertisement.NewBluetoothLEAdvertisementWatcher()
 	if err != nil {
 		return
 	}
-	defer func() {
-		_ = a.watcher.Release()
-		a.watcher = nil
-	}()
+	defer watcher.Release()
+	session.setStop(watcher.Stop)
 
 	// Set scanning mode to active so we receive scan responses
 	// from devices in advertising mode
-	err = a.watcher.SetScanningMode(advertisement.BluetoothLEScanningModeActive)
+	err = watcher.SetScanningMode(advertisement.BluetoothLEScanningModeActive)
 	if err != nil {
 		return
 	}
@@ -161,22 +174,26 @@ func (a *Adapter) Scan(callback func(*Adapter, ScanResult)) (err error) {
 		advertisement.SignatureBluetoothLEAdvertisementReceivedEventArgs,
 	)
 	handler := foundation.NewTypedEventHandler(ole.NewGUID(eventReceivedGuid), func(instance *foundation.TypedEventHandler, sender, arg unsafe.Pointer) {
+		if session.isAbandoned() {
+			return
+		}
 		args := (*advertisement.BluetoothLEAdvertisementReceivedEventArgs)(arg)
 		result := getScanResultFromArgs(args)
 		callback(a, result)
 	})
 	defer handler.Release()
 
-	token, err := a.watcher.AddReceived(handler)
+	token, err := watcher.AddReceived(handler)
 	if err != nil {
 		return
 	}
-	defer a.watcher.RemoveReceived(token)
+	defer watcher.RemoveReceived(token)
 
 	// Wait for when advertisement has stopped by a call to StopScan().
 	// Advertisement doesn't seem to stop right away, there is an
 	// intermediate Stopping state.
-	stoppingChan := make(chan error)
+	// Buffered: nobody receives once the session is abandoned.
+	stoppingChan := make(chan error, 1)
 	// TypedEventHandler<BluetoothLEAdvertisementWatcher, BluetoothLEAdvertisementWatcherStoppedEventArgs>
 	eventStoppedGuid := winrt.ParameterizedInstanceGUID(
 		foundation.GUIDTypedEventHandler,
@@ -199,19 +216,29 @@ func (a *Adapter) Scan(callback func(*Adapter, ScanResult)) (err error) {
 	})
 	defer stoppedHandler.Release()
 
-	token, err = a.watcher.AddStopped(stoppedHandler)
+	token, err = watcher.AddStopped(stoppedHandler)
 	if err != nil {
 		return
 	}
-	defer a.watcher.RemoveStopped(token)
+	defer watcher.RemoveStopped(token)
 
-	err = a.watcher.Start()
+	if session.isAbandoned() { // stopped while starting
+		return nil
+	}
+	err = watcher.Start()
 	if err != nil {
 		return err
 	}
 
 	// Wait until advertisement has stopped, and finish.
-	return <-stoppingChan
+	select {
+	case err := <-stoppingChan:
+		return err
+	case <-session.abandoned:
+		// Nobody waits for this scan any more. Best effort: this may never return.
+		_ = watcher.Stop()
+		return session.abandonErr
+	}
 }
 
 func getScanResultFromArgs(args *advertisement.BluetoothLEAdvertisementReceivedEventArgs) ScanResult {
@@ -281,11 +308,11 @@ func bufferToSlice(buffer *streams.IBuffer) []byte {
 // StopScan stops any in-progress scan. It can be called from within a Scan
 // callback to stop the current scan. If no scan is in progress, an error will
 // be returned.
+//
+// A scan Windows does not stop within scanStopTimeout is abandoned, so the
+// next Scan can start.
 func (a *Adapter) StopScan() error {
-	if a.watcher == nil {
-		return errNotScanning
-	}
-	return a.watcher.Stop()
+	return a.scans.stop(scanStopTimeout)
 }
 
 // Device is a connection to a remote peripheral.
