@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
-	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -337,8 +335,7 @@ type Device struct {
 	session                       *genericattributeprofile.GattSession
 	connectionStatusListenerToken foundation.EventRegistrationToken
 	connectionStatusListener      *foundation.TypedEventHandler
-	services                      *openServices
-	subscriptions                 *valueSubscriptions
+	gatt                          *gattObjects
 	link                          *linkState
 }
 
@@ -353,82 +350,6 @@ func (s *linkState) report(d Device, connected bool) {
 	if s.connected.CompareAndSwap(!connected, connected) && s.handler != nil {
 		s.handler(d, connected)
 	}
-}
-
-// openServices are the services DiscoverServices returned, which Disconnect closes.
-type openServices struct {
-	mu   sync.Mutex
-	list []*genericattributeprofile.GattDeviceService
-}
-
-func (s *openServices) add(srv *genericattributeprofile.GattDeviceService) {
-	s.mu.Lock()
-	if !slices.Contains(s.list, srv) {
-		s.list = append(s.list, srv)
-	}
-	s.mu.Unlock()
-}
-
-func (s *openServices) close() {
-	s.mu.Lock()
-	list := s.list
-	s.list = nil
-	s.mu.Unlock()
-	debugf("closing %d services", len(list))
-	for _, srv := range list {
-		_ = srv.Close()
-	}
-}
-
-// valueSubscription is one characteristic's notification handler.
-type valueSubscription struct {
-	handler *foundation.TypedEventHandler
-	token   foundation.EventRegistrationToken
-}
-
-// valueSubscriptions are the notification handlers of a connection. They are
-// removed before its services are closed, as Bleak does.
-type valueSubscriptions struct {
-	mu   sync.Mutex
-	list map[*genericattributeprofile.GattCharacteristic]valueSubscription
-}
-
-func (s *valueSubscriptions) set(characteristic *genericattributeprofile.GattCharacteristic, subscription valueSubscription) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.list == nil {
-		s.list = make(map[*genericattributeprofile.GattCharacteristic]valueSubscription)
-	}
-	s.list[characteristic] = subscription
-}
-
-// remove unsubscribes one characteristic. Without a subscription it does nothing.
-func (s *valueSubscriptions) remove(characteristic *genericattributeprofile.GattCharacteristic) {
-	s.mu.Lock()
-	subscription, ok := s.list[characteristic]
-	delete(s.list, characteristic)
-	s.mu.Unlock()
-	if ok {
-		subscription.cancel(characteristic)
-	}
-}
-
-func (s *valueSubscriptions) removeAll() {
-	s.mu.Lock()
-	list := s.list
-	s.list = nil
-	s.mu.Unlock()
-	debugf("removing %d notification handlers", len(list))
-	for characteristic, subscription := range list {
-		subscription.cancel(characteristic)
-	}
-}
-
-func (s valueSubscription) cancel(characteristic *genericattributeprofile.GattCharacteristic) {
-	if err := characteristic.RemoveValueChanged(s.token); err != nil {
-		debugf("removing a notification handler failed: %v", err)
-	}
-	s.handler.Release()
 }
 
 // Connect starts a connection attempt to the given peripheral device address.
@@ -517,11 +438,10 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 
 		Address: address,
 
-		device:        bleDevice,
-		session:       newSession,
-		services:      &openServices{},
-		subscriptions: &valueSubscriptions{},
-		link:          &linkState{handler: a.connectHandler},
+		device:  bleDevice,
+		session: newSession,
+		gatt:    &gattObjects{},
+		link:    &linkState{handler: a.connectHandler},
 	}
 
 	// https://learn.microsoft.com/en-us/uwp/api/windows.devices.bluetooth.bluetoothledevice.connectionstatuschanged
@@ -618,16 +538,16 @@ func (d Device) LinkUp() bool {
 	return err == nil && up
 }
 
-// ForgetServices closes the services and notification handlers of a link that
-// dropped; they stay dead when Windows brings the link back. DiscoverServices
-// has to run again after it.
+// ForgetServices retires the services, characteristics and notification
+// handlers of a link that dropped; they stay dead when Windows brings the link
+// back. DiscoverServices has to run again after it.
 func (d Device) ForgetServices() {
 	if d.closing() {
 		return
 	}
-	defer traceCall("forgetting the services")()
-	d.subscriptions.removeAll()
-	d.services.close()
+	d.gatt.release(gattReleaseWait, func(name string) (done func()) {
+		return traceCall("forgetting the services: " + name)
+	})
 }
 
 func (d Device) connected() (bool, error) {
@@ -666,21 +586,9 @@ func (d Device) Disconnect() error {
 
 		// The order is Bleak's:
 		// https://bleak.readthedocs.io/en/latest/_modules/bleak/backends/winrt/client.html
-		done := enter("removing the notification handlers")
-		d.subscriptions.removeAll()
-		done()
+		d.gatt.release(gattDisconnectWait, enter)
 
-		// HACK: Give Windows BLE stack time to settle before closing.
-		// Without this delay, Close() can hang indefinitely on Windows 11.
-		time.Sleep(100 * time.Millisecond)
-
-		// Windows keeps open services for seconds and answers AccessDenied to
-		// the next discovery of their characteristics.
-		done = enter("closing the services")
-		d.services.close()
-		done()
-
-		done = enter("releasing the connection")
+		done := enter("releasing the connection")
 		connErr := d.session.SetMaintainConnection(false)
 		done()
 
