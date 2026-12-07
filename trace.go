@@ -13,6 +13,10 @@ import (
 // stuck. A healthy one returns in milliseconds.
 const stuckCallAfter = 2 * time.Second
 
+// hungCallAfter is when a stuck call gets every goroutine's stack logged. It is
+// past every bounded wait, so only a call Windows never returns from gets there.
+const hungCallAfter = 15 * time.Second
+
 // stackDumpInterval keeps a stack that stays stuck from flooding the log.
 const stackDumpInterval = 30 * time.Second
 
@@ -43,16 +47,16 @@ func debugf(format string, args ...any) {
 //
 //	defer traceCall("closing the session")()
 func traceCall(name string) (done func()) {
-	return timeCall(name, true, stuckCallAfter)
+	return timeCall(name, true, stuckCallAfter, hungCallAfter)
 }
 
 // watchCall is traceCall for calls made every second: it only logs one that
 // gets stuck.
 func watchCall(name string) (done func()) {
-	return timeCall(name, false, stuckCallAfter)
+	return timeCall(name, false, stuckCallAfter, hungCallAfter)
 }
 
-func timeCall(name string, verbose bool, stuckAfter time.Duration) (done func()) {
+func timeCall(name string, verbose bool, stuckAfter, hungAfter time.Duration) (done func()) {
 	if debugLogger.Load() == nil {
 		return func() {}
 	}
@@ -66,8 +70,13 @@ func timeCall(name string, verbose bool, stuckAfter time.Duration) (done func())
 		stuck.Store(true)
 		debugf("call %d: %s STUCK, no return after %s", id, name, stuckAfter)
 	})
+	hung := time.AfterFunc(hungAfter, func() {
+		debugf("call %d: %s HUNG, no return after %s", id, name, hungAfter)
+		debugStacks(fmt.Sprintf("call %d: %s hung", id, name))
+	})
 	return func() {
 		timer.Stop()
+		hung.Stop()
 		if verbose || stuck.Load() {
 			debugf("call %d: %s returned after %s", id, name, time.Since(start).Round(time.Millisecond))
 		}

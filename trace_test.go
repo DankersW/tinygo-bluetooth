@@ -70,14 +70,21 @@ func TestTimeCall(t *testing.T) {
 
 func TestTimeCallReportsAStuckCall(t *testing.T) {
 	lines := captureDebug(t)
-	done := timeCall("closing the session", false, 10*time.Millisecond)
+	lastStackDump.Store(0)
+	done := timeCall("closing the session", false, 10*time.Millisecond, 20*time.Millisecond)
 	deadline := time.Now().Add(2 * time.Second)
-	for lines.count("STUCK") == 0 && time.Now().Before(deadline) {
+	for lines.count("goroutine stacks") == 0 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	done()
 	if got := lines.count("STUCK"); got != 1 {
 		t.Errorf("stuck lines = %d, want 1", got)
+	}
+	if got := lines.count("HUNG"); got != 1 {
+		t.Errorf("hung lines = %d, want 1", got)
+	}
+	if got := lines.count("goroutine stacks (call"); got != 1 {
+		t.Errorf("a hung call must log the stacks once, got %d", got)
 	}
 	if got := lines.count("returned after"); got != 1 {
 		t.Errorf("a stuck call that returns must say so, got %v", lines.lines)
