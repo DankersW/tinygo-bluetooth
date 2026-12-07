@@ -110,6 +110,7 @@ func (s *scanSlot) stop(timeout time.Duration) error {
 		return err
 	case <-timer.C:
 		s.abandon(session, errScanStuck)
+		debugStacks(errScanStuck.Error())
 		return errScanStuck
 	}
 }

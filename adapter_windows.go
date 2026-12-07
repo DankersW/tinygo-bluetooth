@@ -87,12 +87,19 @@ func awaitAsyncOperation(asyncOperation *foundation.IAsyncOperation, genericPara
 	})
 	defer handler.Release()
 
-	asyncOperation.SetCompleted(handler)
+	// Unchecked, a handler Windows refused meant waiting for a completion that
+	// never comes.
+	if err := asyncOperation.SetCompleted(handler); err != nil {
+		return fmt.Errorf("async operation: setting the completion handler: %w", err)
+	}
 
 	// Wait until async operation has stopped, and finish. Windows holds its own
 	// reference to the handler, so a late completion after a timeout is harmless.
 	if !completedWithin(waitChan, asyncOperationTimeout) {
+		debugf("async operation %s not completed after %s, cancelling it", genericParamSignature, asyncOperationTimeout)
+		debugStacks(errAsyncOperationTimeout.Error())
 		cancelAsyncOperation(asyncOperation)
+		debugf("async operation %s cancelled", genericParamSignature)
 		return errAsyncOperationTimeout
 	}
 

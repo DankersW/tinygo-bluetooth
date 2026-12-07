@@ -25,6 +25,7 @@ var (
 	errNoNotifyOrIndicate        = errors.New("bluetooth: notify or indicate not supported")
 	errInvalidNotificationMode   = errors.New("bluetooth: invalid notification mode")
 	errEnableNotificationsFailed = errors.New("bluetooth: enable notifications failed")
+	errDeviceClosed              = errors.New("bluetooth: device is disconnected")
 )
 
 type NotificationMode = genericattributeprofile.GattCharacteristicProperties
@@ -43,6 +44,11 @@ const (
 // Passing a nil slice of UUIDs will return a complete list of
 // services.
 func (d Device) DiscoverServices(filterUUIDs []UUID) ([]DeviceService, error) {
+	if d.closing() {
+		return nil, errDeviceClosed
+	}
+	defer traceCall("discovering the services")()
+
 	// IAsyncOperation<GattDeviceServicesResult>
 	getServicesOperation, err := d.device.GetGattServicesWithCacheModeAsync(bluetooth.BluetoothCacheModeUncached)
 	if err != nil {
@@ -168,6 +174,11 @@ func (s DeviceService) UUID() UUID {
 // Passing a nil slice of UUIDs will return a complete
 // list of characteristics.
 func (s DeviceService) DiscoverCharacteristics(filterUUIDs []UUID) ([]DeviceCharacteristic, error) {
+	if s.device.closing() {
+		return nil, errDeviceClosed
+	}
+	defer traceCall("discovering the characteristics of " + s.UUID().String())()
+
 	getCharacteristicsOp, err := s.service.GetCharacteristicsWithCacheModeAsync(bluetooth.BluetoothCacheModeUncached)
 	if err != nil {
 		return nil, err
@@ -262,9 +273,6 @@ type DeviceCharacteristic struct {
 	properties     genericattributeprofile.GattCharacteristicProperties
 
 	service DeviceService
-
-	valueChangedEventHandler      *foundation.TypedEventHandler
-	valueChangedEventHandlerToken foundation.EventRegistrationToken
 }
 
 // UUID returns the UUID for this DeviceCharacteristic.
@@ -303,6 +311,11 @@ func (c DeviceCharacteristic) WriteWithoutResponse(p []byte) (n int, err error) 
 }
 
 func (c DeviceCharacteristic) write(p []byte, mode genericattributeprofile.GattWriteOption) (n int, err error) {
+	if c.service.device.closing() {
+		return 0, errDeviceClosed
+	}
+	defer watchCall("writing " + c.UUID().String())()
+
 	// Convert data to buffer
 	writer, err := streams.NewDataWriter()
 	if err != nil {
@@ -353,6 +366,10 @@ func (c DeviceCharacteristic) Read(data []byte) (int, error) {
 	if c.properties&genericattributeprofile.GattCharacteristicPropertiesRead == 0 {
 		return 0, errNoRead
 	}
+	if c.service.device.closing() {
+		return 0, errDeviceClosed
+	}
+	defer watchCall("reading " + c.UUID().String())()
 
 	readOp, err := c.characteristic.ReadValueWithCacheModeAsync(bluetooth.BluetoothCacheModeUncached)
 	if err != nil {
@@ -462,11 +479,14 @@ func (c DeviceCharacteristic) EnableNotificationsWithMode(mode NotificationMode,
 		return errInvalidNotificationMode
 	}
 
-	if c.valueChangedEventHandler != nil {
-		_ = c.characteristic.RemoveValueChanged(c.valueChangedEventHandlerToken)
-		c.valueChangedEventHandler.Release()
-		c.valueChangedEventHandler = nil
+	if c.service.device.closing() {
+		return errDeviceClosed
 	}
+	defer traceCall("setting notifications of " + c.UUID().String())()
+
+	// Kept on the device, not on c: c is a copy, and Disconnect has to find it.
+	subscriptions := c.service.device.subscriptions
+	subscriptions.remove(c.characteristic)
 
 	if mode != NotificationModeDisable {
 		// listen value changed event
@@ -501,10 +521,10 @@ func (c DeviceCharacteristic) EnableNotificationsWithMode(mode NotificationMode,
 		})
 		token, err := c.characteristic.AddValueChanged(valueChangedEventHandler)
 		if err != nil {
+			valueChangedEventHandler.Release()
 			return err
 		}
-		c.valueChangedEventHandlerToken = token
-		c.valueChangedEventHandler = valueChangedEventHandler
+		subscriptions.set(c.characteristic, valueSubscription{handler: valueChangedEventHandler, token: token})
 	}
 
 	writeOp, err := c.characteristic.WriteClientCharacteristicConfigurationDescriptorAsync(configValue)

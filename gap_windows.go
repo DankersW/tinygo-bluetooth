@@ -150,12 +150,17 @@ func (a *Adapter) Scan(callback func(*Adapter, ScanResult)) error {
 
 // runScan scans until StopScan stops the watcher or the session is abandoned.
 func (a *Adapter) runScan(session *scanSession, callback func(*Adapter, ScanResult)) (err error) {
+	done := traceCall("scan: creating the watcher")
 	watcher, err := advertisement.NewBluetoothLEAdvertisementWatcher()
+	done()
 	if err != nil {
 		return
 	}
 	defer watcher.Release()
-	session.setStop(watcher.Stop)
+	session.setStop(func() error {
+		defer traceCall("scan: stopping the watcher")()
+		return watcher.Stop()
+	})
 
 	// Set scanning mode to active so we receive scan responses
 	// from devices in advertising mode
@@ -203,6 +208,7 @@ func (a *Adapter) runScan(session *scanSession, callback func(*Adapter, ScanResu
 	stoppedHandler := foundation.NewTypedEventHandler(ole.NewGUID(eventStoppedGuid), func(_ *foundation.TypedEventHandler, _, arg unsafe.Pointer) {
 		args := (*advertisement.BluetoothLEAdvertisementWatcherStoppedEventArgs)(arg)
 		errCode, err := args.GetError()
+		debugf("scan: watcher stopped, code %d, err %v", errCode, err)
 		if err != nil {
 			// Got an error while getting the error value, that shouldn't
 			// happen.
@@ -223,9 +229,12 @@ func (a *Adapter) runScan(session *scanSession, callback func(*Adapter, ScanResu
 	defer watcher.RemoveStopped(token)
 
 	if session.isAbandoned() { // stopped while starting
+		debugf("scan: stopped before it started")
 		return nil
 	}
+	done = traceCall("scan: starting the watcher")
 	err = watcher.Start()
+	done()
 	if err != nil {
 		return err
 	}
@@ -236,7 +245,9 @@ func (a *Adapter) runScan(session *scanSession, callback func(*Adapter, ScanResu
 		return err
 	case <-session.abandoned:
 		// Nobody waits for this scan any more. Best effort: this may never return.
+		debugf("scan: abandoned (%v), stopping its watcher", session.abandonErr)
 		_ = watcher.Stop()
+		debugf("scan: abandoned watcher stopped")
 		return session.abandonErr
 	}
 }
@@ -327,12 +338,14 @@ type Device struct {
 	connectionStatusListenerToken foundation.EventRegistrationToken
 	connectionStatusListener      *foundation.TypedEventHandler
 	services                      *openServices
+	subscriptions                 *valueSubscriptions
 	link                          *linkState
 }
 
 // linkState calls the connect handler once for each change of the link.
 type linkState struct {
 	connected atomic.Bool
+	closing   atomic.Bool // set by Disconnect: the device takes no more calls
 	handler   func(device Device, connected bool)
 }
 
@@ -361,9 +374,61 @@ func (s *openServices) close() {
 	list := s.list
 	s.list = nil
 	s.mu.Unlock()
+	debugf("disconnect: closing %d services", len(list))
 	for _, srv := range list {
 		_ = srv.Close()
 	}
+}
+
+// valueSubscription is one characteristic's notification handler.
+type valueSubscription struct {
+	handler *foundation.TypedEventHandler
+	token   foundation.EventRegistrationToken
+}
+
+// valueSubscriptions are the notification handlers of a connection. Disconnect
+// removes them before it closes the services, as Bleak does.
+type valueSubscriptions struct {
+	mu   sync.Mutex
+	list map[*genericattributeprofile.GattCharacteristic]valueSubscription
+}
+
+func (s *valueSubscriptions) set(characteristic *genericattributeprofile.GattCharacteristic, subscription valueSubscription) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.list == nil {
+		s.list = make(map[*genericattributeprofile.GattCharacteristic]valueSubscription)
+	}
+	s.list[characteristic] = subscription
+}
+
+// remove unsubscribes one characteristic. Without a subscription it does nothing.
+func (s *valueSubscriptions) remove(characteristic *genericattributeprofile.GattCharacteristic) {
+	s.mu.Lock()
+	subscription, ok := s.list[characteristic]
+	delete(s.list, characteristic)
+	s.mu.Unlock()
+	if ok {
+		subscription.cancel(characteristic)
+	}
+}
+
+func (s *valueSubscriptions) removeAll() {
+	s.mu.Lock()
+	list := s.list
+	s.list = nil
+	s.mu.Unlock()
+	debugf("disconnect: removing %d notification handlers", len(list))
+	for characteristic, subscription := range list {
+		subscription.cancel(characteristic)
+	}
+}
+
+func (s valueSubscription) cancel(characteristic *genericattributeprofile.GattCharacteristic) {
+	if err := characteristic.RemoveValueChanged(s.token); err != nil {
+		debugf("removing a notification handler failed: %v", err)
+	}
+	s.handler.Release()
 }
 
 // Connect starts a connection attempt to the given peripheral device address.
@@ -375,16 +440,22 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 		winAddr += uint64(address.MAC[i]) << (8 * i)
 	}
 
+	debugf("connect: %s", address.String())
+
 	// IAsyncOperation<BluetoothLEDevice>
+	done := traceCall("connect: getting the device")
 	bleDeviceOp, err := bluetooth.BluetoothLEDeviceFromBluetoothAddressAsync(winAddr)
 	if err != nil {
+		done()
 		return Device{}, err
 	}
 	defer bleDeviceOp.Release()
 
 	// We need to pass the signature of the parameter returned by the async operation:
 	// IAsyncOperation<BluetoothLEDevice>
-	if err := awaitAsyncOperation(bleDeviceOp, bluetooth.SignatureBluetoothLEDevice); err != nil {
+	err = awaitAsyncOperation(bleDeviceOp, bluetooth.SignatureBluetoothLEDevice)
+	done()
+	if err != nil {
 		return Device{}, fmt.Errorf("error connecting to device: %w", err)
 	}
 
@@ -411,13 +482,17 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 	// Windows does not support explicitly connecting to a device.
 	// Instead it has the concept of a GATT session that is owned
 	// by the calling program.
+	done = traceCall("connect: getting the GATT session")
 	gattSessionOp, err := genericattributeprofile.GattSessionFromDeviceIdAsync(dID) // IAsyncOperation<GattSession>
 	if err != nil {
+		done()
 		return Device{}, err
 	}
 	defer gattSessionOp.Release()
 
-	if err := awaitAsyncOperation(gattSessionOp, genericattributeprofile.SignatureGattSession); err != nil {
+	err = awaitAsyncOperation(gattSessionOp, genericattributeprofile.SignatureGattSession)
+	done()
+	if err != nil {
 		return Device{}, fmt.Errorf("error getting gatt session: %w", err)
 	}
 
@@ -427,7 +502,10 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 	}
 	newSession := (*genericattributeprofile.GattSession)(gattRes)
 	// This keeps the device connected until we set maintain_connection = False.
-	if err := newSession.SetMaintainConnection(true); err != nil {
+	done = traceCall("connect: maintaining the connection")
+	err = newSession.SetMaintainConnection(true)
+	done()
+	if err != nil {
 		return Device{}, err
 	}
 
@@ -439,10 +517,11 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 
 		Address: address,
 
-		device:   bleDevice,
-		session:  newSession,
-		services: &openServices{},
-		link:     &linkState{handler: a.connectHandler},
+		device:        bleDevice,
+		session:       newSession,
+		services:      &openServices{},
+		subscriptions: &valueSubscriptions{},
+		link:          &linkState{handler: a.connectHandler},
 	}
 
 	// https://learn.microsoft.com/en-us/uwp/api/windows.devices.bluetooth.bluetoothledevice.connectionstatuschanged
@@ -453,13 +532,24 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 		"cinterface(IInspectable)", // object
 	)
 	handler := foundation.NewTypedEventHandler(ole.NewGUID(connectionStatusChangedGUID), func(instance *foundation.TypedEventHandler, sender, arg unsafe.Pointer) {
-		status, err := bleDevice.GetConnectionStatus()
-		if err != nil {
+		// No calls into a device that Disconnect is closing: Windows raises this
+		// on its own thread, and the close may be waiting for that thread.
+		if device.closing() {
+			debugf("connection status of %s changed while closing, ignored", address.String())
 			return
 		}
-		device.link.report(device, status == bluetooth.BluetoothConnectionStatusConnected)
+		status, err := bleDevice.GetConnectionStatus()
+		if err != nil {
+			debugf("connection status of %s changed, unreadable: %v", address.String(), err)
+			return
+		}
+		connected := status == bluetooth.BluetoothConnectionStatusConnected
+		debugf("connection status of %s changed: connected=%t", address.String(), connected)
+		device.link.report(device, connected)
 	})
+	done = traceCall("connect: adding the status listener")
 	token, err := device.device.AddConnectionStatusChanged(handler)
+	done()
 	if err != nil {
 		_ = handler.Release()
 		_ = device.Disconnect()
@@ -474,7 +564,10 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 	if params.ConnectionTimeout != 0 {
 		timeout = time.Duration(int64(params.ConnectionTimeout)*625) * time.Microsecond
 	}
-	if err := waitConnected(device.connected, timeout); err != nil {
+	done = traceCall("connect: waiting for the link")
+	err = waitConnected(device.connected, timeout)
+	done()
+	if err != nil {
 		_ = device.Disconnect()
 		return Device{}, err
 	}
@@ -508,6 +601,12 @@ func waitConnected(connected func() (bool, error), timeout time.Duration) error 
 	}
 }
 
+// closing reports whether Disconnect has started. From then on no new call
+// reaches the device.
+func (d Device) closing() bool {
+	return d.link != nil && d.link.closing.Load()
+}
+
 func (d Device) connected() (bool, error) {
 	status, err := d.device.GetConnectionStatus()
 	if err != nil {
@@ -519,10 +618,20 @@ func (d Device) connected() (bool, error) {
 // Disconnect from the BLE device. This method is non-blocking and does not
 // wait until the connection is fully gone.
 func (d Device) Disconnect() error {
+	// Once: a second close would release the device, session and listener twice.
+	if !d.link.closing.CompareAndSwap(false, true) {
+		debugf("disconnect: %s is closed already", d.Address.String())
+		return nil
+	}
+	debugf("disconnect: %s", d.Address.String())
 	d.cancel()
 
 	var step atomic.Value // what the close is doing, for the timeout error
-	step.Store("settling")
+	step.Store("starting")
+	enter := func(name string) (done func()) {
+		step.Store(name)
+		return traceCall("disconnect: " + name)
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -532,33 +641,39 @@ func (d Device) Disconnect() error {
 			defer d.connectionStatusListener.Release()
 		}
 
-		// HACK: Give Windows BLE stack time to settle before closing.
-		// This is a documented workaround from the Bleak Python library.
+		// The order is Bleak's:
 		// https://bleak.readthedocs.io/en/latest/_modules/bleak/backends/winrt/client.html
+		done := enter("removing the notification handlers")
+		d.subscriptions.removeAll()
+		done()
+
+		// HACK: Give Windows BLE stack time to settle before closing.
 		// Without this delay, Close() can hang indefinitely on Windows 11.
-		// Bleak settles before closing the services too.
 		time.Sleep(100 * time.Millisecond)
 
 		// Windows keeps open services for seconds and answers AccessDenied to
 		// the next discovery of their characteristics.
-		step.Store("closing the services")
+		done = enter("closing the services")
 		d.services.close()
+		done()
 
-		step.Store("releasing the connection")
+		done = enter("releasing the connection")
 		connErr := d.session.SetMaintainConnection(false)
-
-		// TODO: find a way to unscribribe from notifications like how Bleak does
+		done()
 
 		time.Sleep(100 * time.Millisecond)
 
-		step.Store("closing the session")
+		done = enter("closing the session")
 		sessionCloseErr := d.session.Close()
+		done()
 		if d.connectionStatusListener != nil {
-			step.Store("removing the status listener")
+			done = enter("removing the status listener")
 			_ = d.device.RemoveConnectionStatusChanged(d.connectionStatusListenerToken)
+			done()
 		}
-		step.Store("closing the device")
+		done = enter("closing the device")
 		deviceCloseErr := d.device.Close()
+		done()
 
 		errCh <- errors.Join(connErr, sessionCloseErr, deviceCloseErr)
 	}()
@@ -566,8 +681,10 @@ func (d Device) Disconnect() error {
 	var closeErr error
 	select {
 	case closeErr = <-errCh:
+		debugf("disconnect: %s closed, err %v", d.Address.String(), closeErr)
 	case <-time.After(disconnectTimeout):
 		closeErr = fmt.Errorf("disconnect timed out %s: %w", step.Load(), context.DeadlineExceeded)
+		debugStacks(closeErr.Error())
 	}
 	// A disconnect this side asked for is reported too, once.
 	d.link.report(d, false)
