@@ -374,7 +374,7 @@ func (s *openServices) close() {
 	list := s.list
 	s.list = nil
 	s.mu.Unlock()
-	debugf("disconnect: closing %d services", len(list))
+	debugf("closing %d services", len(list))
 	for _, srv := range list {
 		_ = srv.Close()
 	}
@@ -386,8 +386,8 @@ type valueSubscription struct {
 	token   foundation.EventRegistrationToken
 }
 
-// valueSubscriptions are the notification handlers of a connection. Disconnect
-// removes them before it closes the services, as Bleak does.
+// valueSubscriptions are the notification handlers of a connection. They are
+// removed before its services are closed, as Bleak does.
 type valueSubscriptions struct {
 	mu   sync.Mutex
 	list map[*genericattributeprofile.GattCharacteristic]valueSubscription
@@ -418,7 +418,7 @@ func (s *valueSubscriptions) removeAll() {
 	list := s.list
 	s.list = nil
 	s.mu.Unlock()
-	debugf("disconnect: removing %d notification handlers", len(list))
+	debugf("removing %d notification handlers", len(list))
 	for characteristic, subscription := range list {
 		subscription.cancel(characteristic)
 	}
@@ -605,6 +605,29 @@ func waitConnected(connected func() (bool, error), timeout time.Duration) error 
 // reaches the device.
 func (d Device) closing() bool {
 	return d.link != nil && d.link.closing.Load()
+}
+
+// LinkUp reports whether Windows has the link to the device up. The GATT
+// session maintains the connection, so Windows brings a dropped link back by
+// itself. Its services do not come back: see ForgetServices.
+func (d Device) LinkUp() bool {
+	if d.closing() {
+		return false
+	}
+	up, err := d.connected()
+	return err == nil && up
+}
+
+// ForgetServices closes the services and notification handlers of a link that
+// dropped; they stay dead when Windows brings the link back. DiscoverServices
+// has to run again after it.
+func (d Device) ForgetServices() {
+	if d.closing() {
+		return
+	}
+	defer traceCall("forgetting the services")()
+	d.subscriptions.removeAll()
+	d.services.close()
 }
 
 func (d Device) connected() (bool, error) {
