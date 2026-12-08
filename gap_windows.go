@@ -148,7 +148,7 @@ func (a *Adapter) Scan(callback func(*Adapter, ScanResult)) error {
 
 // runScan scans until StopScan stops the watcher or the session is abandoned.
 func (a *Adapter) runScan(session *scanSession, callback func(*Adapter, ScanResult)) (err error) {
-	done := traceCall("scan: creating the watcher")
+	done := watchCall("scan: creating the watcher")
 	watcher, err := advertisement.NewBluetoothLEAdvertisementWatcher()
 	done()
 	if err != nil {
@@ -156,7 +156,7 @@ func (a *Adapter) runScan(session *scanSession, callback func(*Adapter, ScanResu
 	}
 	defer watcher.Release()
 	session.setStop(func() error {
-		defer traceCall("scan: stopping the watcher")()
+		defer watchCall("scan: stopping the watcher")()
 		return watcher.Stop()
 	})
 
@@ -230,7 +230,7 @@ func (a *Adapter) runScan(session *scanSession, callback func(*Adapter, ScanResu
 		debugf("scan: stopped before it started")
 		return nil
 	}
-	done = traceCall("scan: starting the watcher")
+	done = watchCall("scan: starting the watcher")
 	err = watcher.Start()
 	done()
 	if err != nil {
@@ -361,22 +361,16 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 		winAddr += uint64(address.MAC[i]) << (8 * i)
 	}
 
-	debugf("connect: %s", address.String())
-
 	// IAsyncOperation<BluetoothLEDevice>
-	done := traceCall("connect: getting the device")
 	bleDeviceOp, err := bluetooth.BluetoothLEDeviceFromBluetoothAddressAsync(winAddr)
 	if err != nil {
-		done()
 		return Device{}, err
 	}
 	defer bleDeviceOp.Release()
 
 	// We need to pass the signature of the parameter returned by the async operation:
 	// IAsyncOperation<BluetoothLEDevice>
-	err = awaitAsyncOperation(bleDeviceOp, bluetooth.SignatureBluetoothLEDevice)
-	done()
-	if err != nil {
+	if err := awaitAsyncOperation(bleDeviceOp, bluetooth.SignatureBluetoothLEDevice); err != nil {
 		return Device{}, fmt.Errorf("error connecting to device: %w", err)
 	}
 
@@ -403,17 +397,13 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 	// Windows does not support explicitly connecting to a device.
 	// Instead it has the concept of a GATT session that is owned
 	// by the calling program.
-	done = traceCall("connect: getting the GATT session")
 	gattSessionOp, err := genericattributeprofile.GattSessionFromDeviceIdAsync(dID) // IAsyncOperation<GattSession>
 	if err != nil {
-		done()
 		return Device{}, err
 	}
 	defer gattSessionOp.Release()
 
-	err = awaitAsyncOperation(gattSessionOp, genericattributeprofile.SignatureGattSession)
-	done()
-	if err != nil {
+	if err := awaitAsyncOperation(gattSessionOp, genericattributeprofile.SignatureGattSession); err != nil {
 		return Device{}, fmt.Errorf("error getting gatt session: %w", err)
 	}
 
@@ -423,7 +413,7 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 	}
 	newSession := (*genericattributeprofile.GattSession)(gattRes)
 	// This keeps the device connected until we set maintain_connection = False.
-	done = traceCall("connect: maintaining the connection")
+	done := watchCall("connect: maintaining the connection")
 	err = newSession.SetMaintainConnection(true)
 	done()
 	if err != nil {
@@ -467,7 +457,7 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 		debugf("connection status of %s changed: connected=%t", address.String(), connected)
 		device.link.report(device, connected)
 	})
-	done = traceCall("connect: adding the status listener")
+	done = watchCall("connect: adding the status listener")
 	token, err := device.device.AddConnectionStatusChanged(handler)
 	done()
 	if err != nil {
@@ -484,10 +474,7 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 	if params.ConnectionTimeout != 0 {
 		timeout = time.Duration(int64(params.ConnectionTimeout)*625) * time.Microsecond
 	}
-	done = traceCall("connect: waiting for the link")
-	err = waitConnected(device.connected, timeout)
-	done()
-	if err != nil {
+	if err := waitConnected(device.connected, timeout); err != nil {
 		_ = device.Disconnect()
 		return Device{}, err
 	}
@@ -546,7 +533,7 @@ func (d Device) ForgetServices() {
 		return
 	}
 	d.gatt.release(gattReleaseWait, func(name string) (done func()) {
-		return traceCall("forgetting the services: " + name)
+		return watchCall("forgetting the services: " + name)
 	})
 }
 
@@ -566,14 +553,13 @@ func (d Device) Disconnect() error {
 		debugf("disconnect: %s is closed already", d.Address.String())
 		return nil
 	}
-	debugf("disconnect: %s", d.Address.String())
 	d.cancel()
 
 	var step atomic.Value // what the close is doing, for the timeout error
 	step.Store("starting")
 	enter := func(name string) (done func()) {
 		step.Store(name)
-		return traceCall("disconnect: " + name)
+		return watchCall("disconnect: " + name)
 	}
 
 	errCh := make(chan error, 1)

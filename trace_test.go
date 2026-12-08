@@ -41,37 +41,18 @@ func captureDebug(t *testing.T) *debugLines {
 	return lines
 }
 
-func TestTimeCall(t *testing.T) {
-	tests := []struct {
-		name         string
-		call         func(name string) func()
-		wantCalled   int
-		wantReturned int
-	}{
-		{"a traced call logs its start and return", traceCall, 1, 1},
-		{"a watched call that returns in time logs nothing", watchCall, 0, 0},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			lines := captureDebug(t)
-			tt.call("closing the session")()
-			if got := lines.count(": closing the session"); got != tt.wantCalled+tt.wantReturned {
-				t.Errorf("lines = %v, want %d", lines.lines, tt.wantCalled+tt.wantReturned)
-			}
-			if got := lines.count("returned after"); got != tt.wantReturned {
-				t.Errorf("return lines = %d, want %d", got, tt.wantReturned)
-			}
-			if got := lines.count("STUCK"); got != 0 {
-				t.Errorf("stuck lines = %d, want 0", got)
-			}
-		})
+func TestWatchCallIsQuietWhenTheCallReturns(t *testing.T) {
+	lines := captureDebug(t)
+	watchCall("closing the session")()
+	if len(lines.lines) != 0 {
+		t.Errorf("lines = %v, want none", lines.lines)
 	}
 }
 
 func TestTimeCallReportsAStuckCall(t *testing.T) {
 	lines := captureDebug(t)
 	lastStackDump.Store(0)
-	done := timeCall("closing the session", false, 10*time.Millisecond, 20*time.Millisecond)
+	done := timeCall("closing the session", 10*time.Millisecond, 20*time.Millisecond)
 	deadline := time.Now().Add(2 * time.Second)
 	for lines.count("goroutine stacks") == 0 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
@@ -93,7 +74,7 @@ func TestTimeCallReportsAStuckCall(t *testing.T) {
 
 func TestDebugIsOffByDefault(t *testing.T) {
 	SetDebugLogger(nil)
-	traceCall("anything")() // must not panic without a logger
+	watchCall("anything")() // must not panic without a logger
 	debugf("nothing %d", 1)
 	debugStacks("nothing")
 }

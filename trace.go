@@ -42,29 +42,20 @@ func debugf(format string, args ...any) {
 	}
 }
 
-// traceCall logs a call into the OS stack and its return, and reports it when
-// it has not returned after stuckCallAfter:
+// watchCall reports a call into the OS stack that has not returned after
+// stuckCallAfter, and logs every stack when it stays away for hungCallAfter:
 //
-//	defer traceCall("closing the session")()
-func traceCall(name string) (done func()) {
-	return timeCall(name, true, stuckCallAfter, hungCallAfter)
-}
-
-// watchCall is traceCall for calls made every second: it only logs one that
-// gets stuck.
+//	defer watchCall("closing the session")()
 func watchCall(name string) (done func()) {
-	return timeCall(name, false, stuckCallAfter, hungCallAfter)
+	return timeCall(name, stuckCallAfter, hungCallAfter)
 }
 
-func timeCall(name string, verbose bool, stuckAfter, hungAfter time.Duration) (done func()) {
+func timeCall(name string, stuckAfter, hungAfter time.Duration) (done func()) {
 	if debugLogger.Load() == nil {
 		return func() {}
 	}
 	id := callSequence.Add(1)
 	start := time.Now()
-	if verbose {
-		debugf("call %d: %s", id, name)
-	}
 	var stuck atomic.Bool
 	timer := time.AfterFunc(stuckAfter, func() {
 		stuck.Store(true)
@@ -77,7 +68,7 @@ func timeCall(name string, verbose bool, stuckAfter, hungAfter time.Duration) (d
 	return func() {
 		timer.Stop()
 		hung.Stop()
-		if verbose || stuck.Load() {
+		if stuck.Load() {
 			debugf("call %d: %s returned after %s", id, name, time.Since(start).Round(time.Millisecond))
 		}
 	}

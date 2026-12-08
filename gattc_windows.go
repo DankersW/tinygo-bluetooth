@@ -47,25 +47,22 @@ func (d Device) DiscoverServices(filterUUIDs []UUID) ([]DeviceService, error) {
 	if d.closing() {
 		return nil, errDeviceClosed
 	}
-	defer traceCall("discovering the services")()
+	defer watchCall("discovering the services")()
 	// Not held in use: a release during the discovery leaves these services
 	// stamped with a retired generation, and they take no calls.
 	generation := d.gatt.generation.Load()
 
 	// IAsyncOperation<GattDeviceServicesResult>
-	debugf("discovering the services: starting the operation")
 	getServicesOperation, err := d.device.GetGattServicesWithCacheModeAsync(bluetooth.BluetoothCacheModeUncached)
 	if err != nil {
 		return nil, err
 	}
 	defer getServicesOperation.Release()
 
-	debugf("discovering the services: waiting for the operation")
 	if err := awaitAsyncOperation(getServicesOperation, genericattributeprofile.SignatureGattDeviceServicesResult); err != nil {
 		return nil, err
 	}
 
-	debugf("discovering the services: reading the result")
 	res, err := getServicesOperation.GetResults()
 	if err != nil {
 		return nil, err
@@ -93,8 +90,6 @@ func (d Device) DiscoverServices(filterUUIDs []UUID) ([]DeviceService, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	debugf("discovering the services: %d found, generation %d", servicesSize, generation)
 
 	var services []DeviceService
 	for i := uint32(0); i < servicesSize; i++ {
@@ -189,7 +184,7 @@ func (s DeviceService) DiscoverCharacteristics(filterUUIDs []UUID) ([]DeviceChar
 	if s.device.closing() {
 		return nil, errDeviceClosed
 	}
-	defer traceCall("discovering the characteristics of " + s.UUID().String())()
+	defer watchCall("discovering the characteristics of " + s.UUID().String())()
 
 	var characteristics []DeviceCharacteristic
 	err := s.device.gatt.use(s.generation, func() (err error) {
@@ -530,7 +525,7 @@ func (c DeviceCharacteristic) EnableNotificationsWithMode(mode NotificationMode,
 	if c.service.device.closing() {
 		return errDeviceClosed
 	}
-	defer traceCall("setting notifications of " + c.UUID().String())()
+	defer watchCall("setting notifications of " + c.UUID().String())()
 
 	return c.use(func() error { return c.setNotifications(mode, configValue, callback) })
 }
