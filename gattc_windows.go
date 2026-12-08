@@ -25,6 +25,7 @@ var (
 	errNoNotifyOrIndicate        = errors.New("bluetooth: notify or indicate not supported")
 	errInvalidNotificationMode   = errors.New("bluetooth: invalid notification mode")
 	errEnableNotificationsFailed = errors.New("bluetooth: enable notifications failed")
+	errDeviceClosed              = errors.New("bluetooth: device is disconnected")
 )
 
 type NotificationMode = genericattributeprofile.GattCharacteristicProperties
@@ -43,6 +44,14 @@ const (
 // Passing a nil slice of UUIDs will return a complete list of
 // services.
 func (d Device) DiscoverServices(filterUUIDs []UUID) ([]DeviceService, error) {
+	if d.closing() {
+		return nil, errDeviceClosed
+	}
+	defer watchCall("discovering the services")()
+	// Not held in use: a release during the discovery leaves these services
+	// stamped with a retired generation, and they take no calls.
+	generation := d.gatt.generation.Load()
+
 	// IAsyncOperation<GattDeviceServicesResult>
 	getServicesOperation, err := d.device.GetGattServicesWithCacheModeAsync(bluetooth.BluetoothCacheModeUncached)
 	if err != nil {
@@ -92,6 +101,7 @@ func (d Device) DiscoverServices(filterUUIDs []UUID) ([]DeviceService, error) {
 		srv := (*genericattributeprofile.GattDeviceService)(s)
 		guid, err := srv.GetUuid()
 		if err != nil {
+			srv.Release()
 			return nil, err
 		}
 
@@ -108,16 +118,18 @@ func (d Device) DiscoverServices(filterUUIDs []UUID) ([]DeviceService, error) {
 				}
 			}
 			if !found {
+				srv.Release()
 				continue
 			}
 		}
 
-		d.services.add(srv)
+		d.gatt.addService(func() { _ = srv.Close() }, func() { srv.Release() })
 
 		services = append(services, DeviceService{
 			uuidWrapper: serviceUuid,
 			service:     srv,
 			device:      d,
+			generation:  generation,
 		})
 	}
 
@@ -149,8 +161,9 @@ type uuidWrapper = UUID
 type DeviceService struct {
 	uuidWrapper
 
-	service *genericattributeprofile.GattDeviceService
-	device  Device
+	service    *genericattributeprofile.GattDeviceService
+	device     Device
+	generation uint64 // of device.gatt: a release retires the service
 }
 
 // UUID returns the UUID for this DeviceService.
@@ -168,6 +181,20 @@ func (s DeviceService) UUID() UUID {
 // Passing a nil slice of UUIDs will return a complete
 // list of characteristics.
 func (s DeviceService) DiscoverCharacteristics(filterUUIDs []UUID) ([]DeviceCharacteristic, error) {
+	if s.device.closing() {
+		return nil, errDeviceClosed
+	}
+	defer watchCall("discovering the characteristics of " + s.UUID().String())()
+
+	var characteristics []DeviceCharacteristic
+	err := s.device.gatt.use(s.generation, func() (err error) {
+		characteristics, err = s.discoverCharacteristics(filterUUIDs)
+		return err
+	})
+	return characteristics, err
+}
+
+func (s DeviceService) discoverCharacteristics(filterUUIDs []UUID) ([]DeviceCharacteristic, error) {
 	getCharacteristicsOp, err := s.service.GetCharacteristicsWithCacheModeAsync(bluetooth.BluetoothCacheModeUncached)
 	if err != nil {
 		return nil, err
@@ -217,6 +244,7 @@ func (s DeviceService) DiscoverCharacteristics(filterUUIDs []UUID) ([]DeviceChar
 		characteristic := (*genericattributeprofile.GattCharacteristic)(c)
 		guid, err := characteristic.GetUuid()
 		if err != nil {
+			characteristic.Release()
 			return nil, err
 		}
 
@@ -224,6 +252,7 @@ func (s DeviceService) DiscoverCharacteristics(filterUUIDs []UUID) ([]DeviceChar
 
 		properties, err := characteristic.GetCharacteristicProperties()
 		if err != nil {
+			characteristic.Release()
 			return nil, err
 		}
 
@@ -238,9 +267,12 @@ func (s DeviceService) DiscoverCharacteristics(filterUUIDs []UUID) ([]DeviceChar
 				}
 			}
 			if !found {
+				characteristic.Release()
 				continue
 			}
 		}
+
+		s.device.gatt.addCharacteristic(func() { characteristic.Release() })
 
 		characteristics = append(characteristics, DeviceCharacteristic{
 			uuidWrapper:    characteristicUUID,
@@ -262,9 +294,6 @@ type DeviceCharacteristic struct {
 	properties     genericattributeprofile.GattCharacteristicProperties
 
 	service DeviceService
-
-	valueChangedEventHandler      *foundation.TypedEventHandler
-	valueChangedEventHandlerToken foundation.EventRegistrationToken
 }
 
 // UUID returns the UUID for this DeviceCharacteristic.
@@ -303,6 +332,24 @@ func (c DeviceCharacteristic) WriteWithoutResponse(p []byte) (n int, err error) 
 }
 
 func (c DeviceCharacteristic) write(p []byte, mode genericattributeprofile.GattWriteOption) (n int, err error) {
+	if c.service.device.closing() {
+		return 0, errDeviceClosed
+	}
+	defer watchCall("writing " + c.UUID().String())()
+
+	err = c.use(func() (err error) {
+		n, err = c.writeValue(p, mode)
+		return err
+	})
+	return n, err
+}
+
+// use runs a call into the characteristic, unless a release retired it.
+func (c DeviceCharacteristic) use(call func() error) error {
+	return c.service.device.gatt.use(c.service.generation, call)
+}
+
+func (c DeviceCharacteristic) writeValue(p []byte, mode genericattributeprofile.GattWriteOption) (n int, err error) {
 	// Convert data to buffer
 	writer, err := streams.NewDataWriter()
 	if err != nil {
@@ -353,7 +400,20 @@ func (c DeviceCharacteristic) Read(data []byte) (int, error) {
 	if c.properties&genericattributeprofile.GattCharacteristicPropertiesRead == 0 {
 		return 0, errNoRead
 	}
+	if c.service.device.closing() {
+		return 0, errDeviceClosed
+	}
+	defer watchCall("reading " + c.UUID().String())()
 
+	var n int
+	err := c.use(func() (err error) {
+		n, err = c.readValue(data)
+		return err
+	})
+	return n, err
+}
+
+func (c DeviceCharacteristic) readValue(data []byte) (int, error) {
 	readOp, err := c.characteristic.ReadValueWithCacheModeAsync(bluetooth.BluetoothCacheModeUncached)
 	if err != nil {
 		return 0, err
@@ -462,11 +522,18 @@ func (c DeviceCharacteristic) EnableNotificationsWithMode(mode NotificationMode,
 		return errInvalidNotificationMode
 	}
 
-	if c.valueChangedEventHandler != nil {
-		_ = c.characteristic.RemoveValueChanged(c.valueChangedEventHandlerToken)
-		c.valueChangedEventHandler.Release()
-		c.valueChangedEventHandler = nil
+	if c.service.device.closing() {
+		return errDeviceClosed
 	}
+	defer watchCall("setting notifications of " + c.UUID().String())()
+
+	return c.use(func() error { return c.setNotifications(mode, configValue, callback) })
+}
+
+func (c DeviceCharacteristic) setNotifications(mode NotificationMode, configValue genericattributeprofile.GattClientCharacteristicConfigurationDescriptorValue, callback func(buf []byte)) error {
+	// Kept on the device, not on c: c is a copy, and a release has to find it.
+	gatt := c.service.device.gatt
+	gatt.unsubscribe(c.characteristic)
 
 	if mode != NotificationModeDisable {
 		// listen value changed event
@@ -501,10 +568,16 @@ func (c DeviceCharacteristic) EnableNotificationsWithMode(mode NotificationMode,
 		})
 		token, err := c.characteristic.AddValueChanged(valueChangedEventHandler)
 		if err != nil {
+			valueChangedEventHandler.Release()
 			return err
 		}
-		c.valueChangedEventHandlerToken = token
-		c.valueChangedEventHandler = valueChangedEventHandler
+		characteristic := c.characteristic
+		gatt.subscribe(characteristic, func() {
+			if err := characteristic.RemoveValueChanged(token); err != nil {
+				debugf("removing a notification handler failed: %v", err)
+			}
+			valueChangedEventHandler.Release()
+		})
 	}
 
 	writeOp, err := c.characteristic.WriteClientCharacteristicConfigurationDescriptorAsync(configValue)
